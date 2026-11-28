@@ -214,6 +214,11 @@ export class QueuedInputsStore {
 		clearTimeout(this.#timer);
 	}
 
+	/** the server rows this page's stop may take back, complete once settled() resolves */
+	withdrawalIds(): string[] {
+		return [...(this.#withdrawal?.texts.keys() ?? [])];
+	}
+
 	/** a row a turn took before the stop landed is not given back, it is in the transcript */
 	stopped(cancelledIds: readonly string[]) {
 		const withdrawal = this.#withdrawal;

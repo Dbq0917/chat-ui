@@ -2,12 +2,13 @@ import { logger } from "$lib/server/logger";
 
 /**
  * Tracks active upstream generation requests so they can be cancelled on demand.
- * Multiple controllers can be registered per conversation (for threaded/background runs).
+ * Multiple controllers can be registered per conversation (for threaded/background runs),
+ * each stamped with the generation it belongs to so a stop can name a single run.
  */
 export class AbortRegistry {
 	private static instance: AbortRegistry;
 
-	private controllers = new Map<string, Set<AbortController>>();
+	private controllers = new Map<string, Map<AbortController, string | undefined>>();
 
 	public static getInstance(): AbortRegistry {
 		if (!AbortRegistry.instance) {
@@ -16,14 +17,14 @@ export class AbortRegistry {
 		return AbortRegistry.instance;
 	}
 
-	public register(conversationId: string, controller: AbortController) {
+	public register(conversationId: string, controller: AbortController, generationId?: string) {
 		const key = conversationId.toString();
 		let set = this.controllers.get(key);
 		if (!set) {
-			set = new Set();
+			set = new Map();
 			this.controllers.set(key, set);
 		}
-		set.add(controller);
+		set.set(controller, generationId);
 		controller.signal.addEventListener(
 			"abort",
 			() => {
@@ -33,17 +34,24 @@ export class AbortRegistry {
 		);
 	}
 
-	public abort(conversationId: string) {
+	/**
+	 * With a generationId only that run's controllers are aborted; without one
+	 * (legacy stop requests carry no id) the whole conversation is stopped.
+	 */
+	public abort(conversationId: string, generationId?: string) {
 		const set = this.controllers.get(conversationId);
 		if (!set?.size) return;
 
-		logger.debug({ conversationId }, "Aborting active generation via AbortRegistry");
-		for (const controller of set) {
+		logger.debug({ conversationId, generationId }, "Aborting active generation via AbortRegistry");
+		for (const [controller, registeredId] of set) {
+			if (generationId !== undefined && registeredId !== generationId) continue;
 			if (!controller.signal.aborted) {
 				controller.abort();
 			}
 		}
-		this.controllers.delete(conversationId);
+		if (set.size === 0) {
+			this.controllers.delete(conversationId);
+		}
 	}
 
 	public unregister(conversationId: string, controller: AbortController) {

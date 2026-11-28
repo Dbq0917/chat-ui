@@ -7,7 +7,7 @@ import { onExit } from "./exitHandler";
 export class AbortedGenerations {
 	private static instance: AbortedGenerations;
 
-	private abortedGenerations: Record<string, Date> = {};
+	private abortedGenerations: Record<string, { updatedAt: Date; generationId?: string }> = {};
 
 	private constructor() {
 		// Poll every 500ms for faster abort detection (reduced from 1000ms)
@@ -25,8 +25,17 @@ export class AbortedGenerations {
 		return AbortedGenerations.instance;
 	}
 
-	public getAbortTime(conversationId: string): Date | undefined {
-		return this.abortedGenerations[conversationId];
+	/**
+	 * A marker naming a generation only applies to that generation; a marker
+	 * without one (legacy stop request) applies to every run in the conversation.
+	 */
+	public getAbortTime(conversationId: string, generationId?: string): Date | undefined {
+		const marker = this.abortedGenerations[conversationId];
+		if (!marker) return undefined;
+		if (marker.generationId && generationId && marker.generationId !== generationId) {
+			return undefined;
+		}
+		return marker.updatedAt;
 	}
 
 	private async updateList() {
@@ -34,7 +43,13 @@ export class AbortedGenerations {
 			const aborts = await collections.abortedGenerations.find({}).sort({ createdAt: 1 }).toArray();
 
 			this.abortedGenerations = Object.fromEntries(
-				aborts.map((abort) => [abort.conversationId.toString(), abort.updatedAt ?? abort.createdAt])
+				aborts.map((abort) => [
+					abort.conversationId.toString(),
+					{
+						updatedAt: abort.updatedAt ?? abort.createdAt,
+						...(abort.generationId ? { generationId: abort.generationId } : {}),
+					},
+				])
 			);
 		} catch (err) {
 			logger.error(err, "Error updating aborted generations list");

@@ -76,6 +76,21 @@ export async function cancelAllQueuedInputs(conversationId: ObjectId): Promise<s
 	return cancelled;
 }
 
+/**
+ * Cancels only the listed rows: a stop from one tab takes back what that page
+ * queued, not what another page of the same conversation is still holding.
+ */
+export async function cancelQueuedInputs(
+	conversationId: ObjectId,
+	ids: ObjectId[]
+): Promise<string[]> {
+	const cancelled: string[] = [];
+	for (const id of ids) {
+		if (await cancelQueuedInput(conversationId, id)) cancelled.push(id.toString());
+	}
+	return cancelled;
+}
+
 export async function hasQueuedInputs(conversationId: ObjectId): Promise<boolean> {
 	return (
 		(await collections.queuedInputs.countDocuments(

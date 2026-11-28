@@ -1,7 +1,11 @@
 import { authCondition } from "$lib/server/auth";
 import { collections } from "$lib/server/database";
 import { AbortRegistry } from "$lib/server/abortRegistry";
-import { cancelAllQueuedInputs } from "$lib/server/queuedInputs/store";
+import {
+	MAX_QUEUED_INPUTS,
+	cancelAllQueuedInputs,
+	cancelQueuedInputs,
+} from "$lib/server/queuedInputs/store";
 import { error } from "@sveltejs/kit";
 import { ObjectId } from "mongodb";
 import { z } from "zod";
@@ -9,6 +13,15 @@ import { z } from "zod";
 const stopPointSchema = z.object({
 	generationId: z.string().uuid(),
 	seenContentLength: z.number().int().nonnegative(),
+});
+
+// A stop from a current client also names the queued inputs its own page is
+// holding, so only those are taken back — another tab's queue survives.
+const stopBodySchema = stopPointSchema.partial().extend({
+	queuedInputIds: z
+		.array(z.string().refine((id) => ObjectId.isValid(id)))
+		.max(MAX_QUEUED_INPUTS * 2)
+		.optional(),
 });
 
 /**
@@ -38,18 +51,28 @@ export async function stopConversation({
 		error(404, "Conversation not found");
 	}
 
-	// Optional stop point from the stopping client (see AbortedGeneration).
+	// Optional stop body from the stopping client (see AbortedGeneration).
 	// Parsed leniently: a stop must succeed even with a missing or malformed
-	// body (legacy clients send none).
-	let stopPoint: z.infer<typeof stopPointSchema> | undefined;
+	// body (legacy clients send none), and those get the conversation-wide stop.
+	let stopBody: z.infer<typeof stopBodySchema> | undefined;
 	try {
-		stopPoint = stopPointSchema.parse(await request.json());
+		stopBody = stopBodySchema.parse(await request.json());
 	} catch {
-		stopPoint = undefined;
+		stopBody = undefined;
 	}
+	const stopPoint =
+		stopBody?.generationId !== undefined && stopBody?.seenContentLength !== undefined
+			? { generationId: stopBody.generationId, seenContentLength: stopBody.seenContentLength }
+			: undefined;
 
 	// cancelled before the abort since an ending turn starts whatever is still queued
-	const cancelledQueuedInputs = await cancelAllQueuedInputs(conversationId);
+	const cancelledQueuedInputs =
+		stopBody?.queuedInputIds !== undefined
+			? await cancelQueuedInputs(
+					conversationId,
+					stopBody.queuedInputIds.map((id) => new ObjectId(id))
+				)
+			: await cancelAllQueuedInputs(conversationId);
 	await abortRunningTurn(conversationId, stopPoint);
 
 	return Response.json({ cancelledQueuedInputs });
@@ -70,5 +93,12 @@ export async function abortRunningTurn(
 		{ upsert: true }
 	);
 
-	AbortRegistry.getInstance().abort(conversationId.toString());
+	const registry = AbortRegistry.getInstance();
+	const key = conversationId.toString();
+	// a stop naming its generation leaves the conversation's other runs alone
+	if (stopPoint?.generationId !== undefined) {
+		registry.abort(key, stopPoint.generationId);
+	} else {
+		registry.abort(key);
+	}
 }

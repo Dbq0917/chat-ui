@@ -125,6 +125,7 @@ describe("QueuedInputsStore", () => {
 
 		store.takeBack();
 		expect(store.items).toEqual([]);
+		expect(store.withdrawalIds()).toEqual(["q1", "q2"]);
 		expect(store.returned).toEqual([]);
 		store.stopped(["q2"]);
 
@@ -152,6 +153,7 @@ describe("QueuedInputsStore", () => {
 		answer(json({ input: view("q9") }));
 		expect(await sent).toBe("withdrawn");
 		await waiting;
+		expect(store.withdrawalIds()).toEqual(["q9"]);
 		store.stopped(["q9"]);
 		expect(store.takeReturned()).toEqual([{ text: "late" }]);
 	});

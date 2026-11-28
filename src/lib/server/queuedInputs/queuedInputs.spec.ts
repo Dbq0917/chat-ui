@@ -10,6 +10,7 @@ import {
 	QueuedInputTooLongError,
 	cancelAllQueuedInputs,
 	cancelQueuedInput,
+	cancelQueuedInputs,
 	claimQueuedInputs,
 	enqueueInput,
 	failQueuedInputs,
@@ -282,6 +283,27 @@ describe.sequential("queued inputs", () => {
 		const left = await queue(conversationId, "left");
 
 		expect(await cancelAllQueuedInputs(conversationId)).toEqual([left._id.toString()]);
+		expect(await collections.queuedInputs.findOne({ _id: taken._id })).toMatchObject({
+			status: "started",
+		});
+	});
+
+	it("cancels only the listed rows when a stop names its page's queue", async () => {
+		const conversationId = conversation();
+		const taken = await queue(conversationId, "taken");
+		await claimQueuedInputs(conversationId, { status: "started" });
+		const mine = await queue(conversationId, "from this tab");
+		const otherTabs = await queue(conversationId, "from another tab");
+
+		expect(await cancelQueuedInputs(conversationId, [mine._id, taken._id])).toEqual([
+			mine._id.toString(),
+		]);
+		expect(await collections.queuedInputs.findOne({ _id: mine._id })).toMatchObject({
+			status: "cancelled",
+		});
+		expect(await collections.queuedInputs.findOne({ _id: otherTabs._id })).toMatchObject({
+			status: "queued",
+		});
 		expect(await collections.queuedInputs.findOne({ _id: taken._id })).toMatchObject({
 			status: "started",
 		});

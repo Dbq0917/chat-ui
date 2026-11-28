@@ -241,7 +241,10 @@ export async function* runMcpFlow({
 	// Also triggers the abort controller to cancel active streams/requests
 	const checkAborted = (): boolean => {
 		if (abortSignal?.aborted) return true;
-		const abortTime = AbortedGenerations.getInstance().getAbortTime(conv._id.toString());
+		const abortTime = AbortedGenerations.getInstance().getAbortTime(
+			conv._id.toString(),
+			generationId
+		);
 		if (abortTime && promptedAt && abortTime > promptedAt) {
 			// Trigger the abort controller to cancel active streams
 			if (abortController && !abortController.signal.aborted) {

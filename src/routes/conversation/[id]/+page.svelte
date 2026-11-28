@@ -729,12 +729,12 @@
 		}
 
 		const sendStopRequest = async () => {
+			// Sent after settled(), so the ids cover this page's in-flight enqueues
+			// too; the server then takes back only this page's queue, not another tab's.
 			const response = await fetch(`${base}/conversation/${page.params.id}/stop-generating`, {
 				method: "POST",
-				...(stopPoint && {
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify(stopPoint),
-				}),
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ ...stopPoint, queuedInputIds: queuedInputs.withdrawalIds() }),
 			});
 			if (!response.ok) {
 				throw new Error(`Stop request failed: ${response.status}`);

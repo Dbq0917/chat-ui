@@ -23,20 +23,30 @@ export async function clearStaleStopMarker(conversationId: ObjectId): Promise<vo
 		.catch((err) => logger.warn({ err }, "[stop] failed to clear a stale stop marker"));
 }
 
-/** Aborts `controller` once a stop marker appears. Returns the function that ends the watch. */
-export function watchStopMarker(conversationId: ObjectId, controller: AbortController): () => void {
+/**
+ * Aborts `controller` once a stop marker meant for this run appears: a marker
+ * naming this generation, or a legacy one naming none. A marker for another
+ * generation is left for its own watcher. Returns the function that ends the watch.
+ */
+export function watchStopMarker(
+	conversationId: ObjectId,
+	controller: AbortController,
+	generationId?: string
+): () => void {
 	const watcher = setInterval(() => {
 		collections.abortedGenerations
 			.findOne({ conversationId })
 			.then((marker) => {
-				if (marker && !controller.signal.aborted) {
+				const meantForThisRun =
+					marker && (!marker.generationId || marker.generationId === generationId);
+				if (meantForThisRun && !controller.signal.aborted) {
 					logger.info(
 						{ conversationId: conversationId.toString() },
 						"Stop marker observed; aborting generation"
 					);
 					controller.abort();
 				}
-				if (marker || controller.signal.aborted) clearInterval(watcher);
+				if (meantForThisRun || controller.signal.aborted) clearInterval(watcher);
 			})
 			.catch(() => {
 				// transient DB error; the next tick retries

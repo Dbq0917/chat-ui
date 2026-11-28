@@ -426,8 +426,8 @@ export async function resumeAnsweredAsk({
 	}
 
 	const run = (async () => {
-		AbortRegistry.getInstance().register(conversationKey, abortController);
-		const stopWatching = watchStopMarker(conversationId, abortController);
+		AbortRegistry.getInstance().register(conversationKey, abortController, generationId);
+		const stopWatching = watchStopMarker(conversationId, abortController, generationId);
 		let failure: string | undefined;
 		let turnClosed = false;
 		try {
@@ -494,7 +494,10 @@ export async function resumeAnsweredAsk({
 			});
 			if (aborted) {
 				await collections.abortedGenerations
-					.deleteOne({ conversationId })
+					.deleteOne({
+						conversationId,
+						$or: [{ generationId }, { generationId: { $exists: false } }],
+					})
 					.catch((err) => logger.warn({ err }, "[ask] failed to consume stop marker"));
 			}
 			if (turnClosed && isMlAssistantConversation(conv)) {

@@ -532,27 +532,31 @@ export async function generateConversationResponse({
 		async start(controller) {
 			const conversationKey = convId.toString();
 			const ctrl = new AbortController();
-			abortRegistry.register(conversationKey, ctrl);
+			abortRegistry.register(conversationKey, ctrl, effectiveGenerationId);
 
 			// Cross-pod and pre-first-token abort path. The in-process registry
 			// only works when the stop request lands on this pod, and the cached
 			// AbortedGenerations map is only consulted between tokens — useless
 			// while awaiting the first token of a slow (e.g. reasoning) model.
 			// Poll the marker collection directly and abort the upstream request
-			// as soon as a stop is observed. Pre-flight deleted any stale marker,
-			// so marker presence means a stop for this generation.
+			// as soon as a stop is observed. Pre-flight deleted any stale marker;
+			// a marker naming another generation belongs to a concurrent run's
+			// stop (e.g. a second tab) and is left for its watcher, while a
+			// legacy marker naming none stops every run in the conversation.
 			const abortMarkerWatcher = setInterval(() => {
 				collections.abortedGenerations
 					.findOne({ conversationId: convId })
 					.then((marker) => {
-						if (marker && !ctrl.signal.aborted) {
+						const meantForThisRun =
+							marker && (!marker.generationId || marker.generationId === effectiveGenerationId);
+						if (meantForThisRun && !ctrl.signal.aborted) {
 							logger.info(
 								{ conversationId: conversationKey },
 								"Stop marker observed; aborting generation"
 							);
 							ctrl.abort();
 						}
-						if (marker || ctrl.signal.aborted) {
+						if (meantForThisRun || ctrl.signal.aborted) {
 							clearInterval(abortMarkerWatcher);
 						}
 					})
@@ -901,14 +905,15 @@ export async function generateConversationResponse({
 			}
 
 			// Consume the stop marker once the stop has been honored and the
-			// interrupted state persisted. Markers are conversation-scoped, so a
-			// leftover would trip the watcher of the next generation; consuming
-			// here (instead of unconditionally deleting in pre-flight) keeps
-			// markers alive long enough for concurrent in-flight generations to
-			// observe them.
+			// interrupted state persisted. Only the markers this run could have
+			// acted on are taken: its own generation's and legacy ones — a marker
+			// a concurrent run's stop just wrote is left for that run's watcher.
 			if (abortedByUser) {
 				await collections.abortedGenerations
-					.deleteOne({ conversationId: convId })
+					.deleteOne({
+						conversationId: convId,
+						$or: [{ generationId: effectiveGenerationId }, { generationId: { $exists: false } }],
+					})
 					.catch((err) => logger.warn(err, "Failed to consume stop marker"));
 			}
 

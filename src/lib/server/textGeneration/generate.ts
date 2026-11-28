@@ -38,6 +38,7 @@ export async function* generate(
 		reasoningOverride,
 		locals,
 		abortController,
+		generationId,
 		messageId,
 	}: GenerateContext,
 	preprompt?: string
@@ -129,7 +130,10 @@ export async function* generate(
 		if (output.generated_text) {
 			// If an abort happened just before final output, stop here and let
 			// the caller emit an interrupted final answer with partial text.
-			const abortTime = AbortedGenerations.getInstance().getAbortTime(conv._id.toString());
+			const abortTime = AbortedGenerations.getInstance().getAbortTime(
+				conv._id.toString(),
+				generationId
+			);
 			if (abortController.signal.aborted || (abortTime && abortTime > promptedAt)) {
 				if (!abortController.signal.aborted) {
 					abortController.abort();
@@ -283,7 +287,7 @@ export async function* generate(
 		}
 
 		// abort check
-		const date = AbortedGenerations.getInstance().getAbortTime(conv._id.toString());
+		const date = AbortedGenerations.getInstance().getAbortTime(conv._id.toString(), generationId);
 
 		if (date && date > promptedAt) {
 			logger.info(`Aborting generation for conversation ${conv._id}`);
