@@ -15,26 +15,30 @@ export function addSibling<T>(conv: Tree<T>, message: NewNode<T>, siblingId: Tre
 		throw new Error("The sibling message doesn't exist");
 	}
 
-	if (!sibling.ancestors || sibling.ancestors?.length === 0) {
-		throw new Error("The sibling message is the root message, therefore we can't add a sibling");
-	}
-
 	const messageId = v4();
+
+	// A root has no ancestors, so its branch point is the root itself. Keeping
+	// the sibling's (empty) ancestor list makes it another root of the tree.
+	const parentId = sibling.ancestors?.length
+		? sibling.ancestors[sibling.ancestors.length - 1]
+		: conv.rootMessageId;
+	const parent = conv.messages.find((m) => m.id === parentId);
+
+	if (!parent) {
+		throw new Error("The sibling message's parent doesn't exist");
+	}
 
 	conv.messages.push({
 		...message,
 		id: messageId,
-		ancestors: sibling.ancestors,
+		ancestors: sibling.ancestors ?? [],
 		children: [],
 	} as TreeNode<T>);
 
-	const nearestAncestorId = sibling.ancestors[sibling.ancestors.length - 1];
-	const nearestAncestor = conv.messages.find((m) => m.id === nearestAncestorId);
-
-	if (nearestAncestor) {
-		if (nearestAncestor.children) {
-			nearestAncestor.children.push(messageId);
-		} else nearestAncestor.children = [messageId];
+	if (parent.children) {
+		parent.children.push(messageId);
+	} else {
+		parent.children = [messageId];
 	}
 
 	return messageId;
