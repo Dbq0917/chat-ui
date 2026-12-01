@@ -41,6 +41,8 @@ function buildFileRefResolver(
 	for (const msg of messages) {
 		if (msg.from !== "user") continue;
 		for (const file of msg.files ?? []) {
+			// a hash reference carries no data, its download failed or never ran
+			if (file.type !== "base64") continue;
 			const mime = file?.mime ?? "";
 			const kind = refKinds.find((k) => k.matches(mime));
 			if (!kind) continue;

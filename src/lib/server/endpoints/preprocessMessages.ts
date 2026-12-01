@@ -1,6 +1,6 @@
 import type { Message } from "$lib/types/Message";
 import type { EndpointMessage } from "./endpoints";
-import { downloadFile } from "../files/downloadFile";
+import { statFile, tryDownloadFile } from "../files/downloadFile";
 import type { ObjectId } from "mongodb";
 import { withTrackioViewContext } from "$lib/utils/trackioView";
 import { withPaperQuoteContext } from "$lib/utils/paper";
@@ -16,13 +16,25 @@ export async function preprocessMessages(
 		.then(stripEmptyInitialSystemMessage);
 }
 
-/** pasted text stays a file, the prompt builder inlines it within the attachment budget */
+/**
+ * Images are downloaded here: the prompt builder and the file-ref resolver need
+ * their data on every request. Text and other files stay hash references with
+ * just their size looked up — the prompt builder fetches only what the history
+ * window keeps, and a file deleted from storage degrades to a placeholder
+ * instead of failing the request with a 404.
+ */
 async function downloadFiles(messages: Message[], convId: ObjectId): Promise<EndpointMessage[]> {
 	return Promise.all(
 		messages.map<Promise<EndpointMessage>>((message) =>
 			Promise.all(
 				(message.files ?? []).map(async (file) => {
-					const downloaded = await downloadFile(file.value, convId);
+					if (file.type !== "hash") return file;
+					if (!file.mime?.startsWith("image/")) {
+						const stat = await statFile(file.value, convId);
+						return stat ? { ...file, size: stat.size } : file;
+					}
+					const downloaded = await tryDownloadFile(file.value, convId);
+					if (!downloaded) return file;
 					// the bucket names a file by conversation id and hash, the message keeps the uploaded name
 					return { ...downloaded, name: file.name || downloaded.name };
 				})

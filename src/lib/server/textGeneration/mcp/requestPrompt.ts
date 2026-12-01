@@ -22,6 +22,7 @@ import { createHistoryWindow, historyCost, windowLimitChars } from "../utils/his
 import type { ToolImageReader } from "../utils/toolImages";
 import { injectPlanState, PLAN_TOOL_NAME } from "../builtinTools/planTool";
 import type { BuiltinTool } from "../builtinTools";
+import { tryDownloadFile } from "$lib/server/files/downloadFile";
 
 /*
  * What the model is sent for a round, shared by runMcpFlow and the decision evals
@@ -226,6 +227,14 @@ export async function buildRequestPrompt({
 		slidingWindow,
 		attachments,
 		mlAssistant,
+		// files are fetched window-first inside: the start is planned from
+		// message metadata, then only the rounds the window keeps are downloaded
+		readFile: (file) => tryDownloadFile(file.value, conv._id),
+		window: {
+			conversationId: conv._id,
+			stored: conv.historyWindow,
+			...(saveWindow ? { save: saveWindow } : {}),
+		},
 	});
 	let prompt: ChatCompletionMessageParam[] = history.messages;
 	const hasSystemMessage = prompt.length > 0 && prompt[0]?.role === "system";
@@ -247,7 +256,7 @@ export async function buildRequestPrompt({
 					offset: prompt.length - history.messages.length,
 					limitChars: windowLimitChars(contextLength, maxTokens),
 					fixedChars: historyCost(oaTools),
-					stored: conv.historyWindow,
+					stored: history.windowStart ?? conv.historyWindow,
 					liveMessageId: messageId,
 					...(saveWindow ? { save: saveWindow } : {}),
 				})

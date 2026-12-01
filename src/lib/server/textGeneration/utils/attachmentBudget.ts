@@ -31,6 +31,17 @@ export const CLIPBOARD_MIME = "application/vnd.chatui.clipboard";
 /** budget is the normal request, minimal is the one retry after the provider refused the size */
 export type AttachmentMode = "budget" | "minimal";
 
+/**
+ * Resolves a file the message still references by hash. Returns the downloaded
+ * file, "omitted" when the history window cut the message it hangs on (a
+ * name+size placeholder stands in), or undefined when the file is gone from
+ * storage (a note stands in, the request is never failed over it).
+ */
+export type FileResolver = (
+	file: MessageFile,
+	index: number
+) => Promise<MessageFile | "omitted" | undefined>;
+
 /** whole is the budget switched off, every file and image sent as is */
 type Plan = AttachmentMode | "whole";
 
@@ -51,11 +62,26 @@ type TextAttachment = {
 	mime: string;
 	text: string;
 	paste: boolean;
+	/** window-cut placeholder: budgeted at this estimated true length, kept out of the report */
+	cut?: number;
 };
 
 type ImageAttachment = { index: number; file: MessageFile };
 
 const formatCount = (n: number) => n.toLocaleString("en-US");
+
+const formatSize = (size: number | undefined) =>
+	size === undefined ? "unknown size" : `${formatCount(size)} bytes`;
+
+/** stands in for a file the history window cut, its content was never fetched */
+export function omittedFileNote(file: MessageFile): string {
+	return `[file omitted from context: ${file.name} (${formatSize(file.size)})]`;
+}
+
+/** stands in for a file that is gone from storage, the request goes on without it */
+export function unavailableFileNote(file: MessageFile): string {
+	return `[file unavailable: ${file.name}]`;
+}
 
 export function truncationMarker(
 	shown: number,
@@ -96,7 +122,7 @@ export function truncateText(
 	return { text: [head, marker, tail].filter(Boolean).join("\n"), shown };
 }
 
-function isTextMime(mime: string): boolean {
+export function isTextMime(mime: string): boolean {
 	const [fileType, fileSubtype] = (mime || "").toLowerCase().split("/");
 	return TEXT_MIME_ALLOWLIST.some((allowed) => {
 		const [type, subtype] = allowed.toLowerCase().split("/");
@@ -104,29 +130,82 @@ function isTextMime(mime: string): boolean {
 	});
 }
 
-function collect(messages: EndpointMessage[]) {
+async function collect(
+	messages: EndpointMessage[],
+	opts: { resolveFile?: FileResolver; estimateOnly?: boolean }
+) {
 	const texts: TextAttachment[] = [];
 	const images: ImageAttachment[] = [];
-	messages.forEach((message, index) => {
-		if (message.from !== "user") return;
+	for (const [index, message] of messages.entries()) {
+		if (message.from !== "user") continue;
 		for (const file of message.files ?? []) {
 			const paste = file.mime === CLIPBOARD_MIME;
 			if (paste || isTextMime(file.mime)) {
+				if (file.type === "hash") {
+					if (opts.estimateOnly) {
+						// window planning pass: the content is not fetched, a padding of
+						// the estimated rendered length stands in for the cost
+						texts.push({
+							index,
+							name: file.name,
+							mime: file.mime,
+							text: "x".repeat(estimatedTextLength(file.size)),
+							paste,
+						});
+						continue;
+					}
+					if (opts.resolveFile) {
+						const resolved = await opts.resolveFile(file, index);
+						if (resolved === "omitted") {
+							texts.push({
+								index,
+								name: file.name,
+								mime: file.mime,
+								text: omittedFileNote(file),
+								paste: true,
+								cut: estimatedTextLength(file.size),
+							});
+							continue;
+						}
+						if (resolved === undefined) {
+							texts.push({
+								index,
+								name: file.name,
+								mime: file.mime,
+								text: unavailableFileNote(file),
+								paste: true,
+							});
+							continue;
+						}
+						const text = Buffer.from(resolved.value, "base64").toString("utf-8");
+						texts.push({ index, name: file.name, mime: file.mime, text, paste });
+						continue;
+					}
+				}
 				const text = Buffer.from(file.value, "base64").toString("utf-8");
 				texts.push({ index, name: file.name, mime: file.mime, text, paste });
 			} else if (file.mime.startsWith("image/")) {
 				images.push({ index, file });
 			}
 		}
-	});
+	}
 	return { texts, images };
 }
 
 /** bounds the marker, whose length varies with its counts and the file name */
 const MARKER_CHARS = 250;
 
-function keptChars(text: string, keep: Keep): number {
-	return text.length <= keep.head + keep.tail ? text.length : keep.head + keep.tail + MARKER_CHARS;
+/**
+ * the length a file of `size` bytes is planned and budgeted with before its
+ * content is fetched: exact for single-byte text, and capped past the point
+ * where the truncation budget makes the true length irrelevant
+ */
+export function estimatedTextLength(size: number | undefined): number {
+	return Math.min(size ?? 0, FILE_TEXT_BUDGET_CHARS + MARKER_CHARS + 1);
+}
+
+function keptChars(length: number, keep: Keep): number {
+	return length <= keep.head + keep.tail ? length : keep.head + keep.tail + MARKER_CHARS;
 }
 
 const renderedChars = (shown: number, total: number) =>
@@ -149,11 +228,12 @@ function planText(
 	const full: Keep = { head: Math.ceil((perFile * 2) / 3), tail: Math.floor(perFile / 3) };
 	const keeps = texts.map(() => full);
 	if (requestChars === undefined) return keeps;
-	let total = texts.reduce((sum, t, i) => sum + keptChars(t.text, keeps[i]), 0);
+	const lengthOf = (t: TextAttachment) => t.cut ?? t.text.length;
+	let total = texts.reduce((sum, t, i) => sum + keptChars(lengthOf(t), keeps[i]), 0);
 	for (const [i, t] of texts.entries()) {
 		if (total <= requestChars) break;
 		if (t.index === opts.newest) continue;
-		total -= keptChars(t.text, keeps[i]) - keptChars(t.text, short);
+		total -= keptChars(lengthOf(t), keeps[i]) - keptChars(lengthOf(t), short);
 		keeps[i] = short;
 	}
 	return keeps;
@@ -166,7 +246,10 @@ async function planImages(
 	opts: { newest: number; mode: Plan }
 ): Promise<Map<MessageFile, ImagePart>> {
 	const whole = opts.mode === "whole";
-	const pool = opts.mode === "minimal" ? images.filter((i) => i.index === opts.newest) : images;
+	// a hash reference is an image whose download failed, it renders as omitted
+	const available = images.filter((i) => i.file.type === "base64");
+	const pool =
+		opts.mode === "minimal" ? available.filter((i) => i.index === opts.newest) : available;
 	const picked = whole ? pool : pool.slice(-MAX_IMAGES);
 	const processed = await Promise.all(picked.map(({ file }) => imageProcessor(file)));
 	const sent = new Map<MessageFile, ImagePart>();
@@ -187,27 +270,41 @@ export async function prepareAttachments(
 	messages: EndpointMessage[],
 	imageProcessor: ReturnType<typeof makeImageProcessor>,
 	isMultimodal: boolean,
-	opts: { limitChars?: number; mode?: AttachmentMode; mlAssistant?: boolean }
+	opts: {
+		limitChars?: number;
+		mode?: AttachmentMode;
+		mlAssistant?: boolean;
+		resolveFile?: FileResolver;
+		/** planning pass only: hash files become estimated padding, images are not processed */
+		estimateOnly?: boolean;
+	}
 ): Promise<{ contentOf: (index: number) => UserContent; report: AttachmentReport }> {
 	const mode: Plan = attachmentBudgetEnabled() ? (opts.mode ?? "budget") : "whole";
 	const newest = messages.findLastIndex((message) => message.from === "user");
-	const { texts, images } = collect(messages);
+	const { texts, images } = await collect(messages, opts);
 	const keeps = planText(texts, { newest, limitChars: opts.limitChars, mode });
 	const rendered = texts.map((t, i) =>
 		truncateText(t.text, t.name, keeps[i], opts.mlAssistant ?? false)
 	);
-	const sent = isMultimodal
-		? await planImages(images, imageProcessor, { newest, mode })
-		: new Map<MessageFile, ImagePart>();
+	const sent =
+		isMultimodal && !opts.estimateOnly
+			? await planImages(images, imageProcessor, { newest, mode })
+			: new Map<MessageFile, ImagePart>();
 
 	const report: AttachmentReport = {
 		newest,
-		texts: texts.map((t, i) => ({
-			index: t.index,
-			name: t.name,
-			total: t.text.length,
-			shown: rendered[i].shown,
-		})),
+		texts: texts.flatMap((t, i) =>
+			t.cut !== undefined
+				? []
+				: [
+						{
+							index: t.index,
+							name: t.name,
+							total: t.text.length,
+							shown: rendered[i].shown,
+						},
+					]
+		),
 		images: isMultimodal
 			? images.map(({ index, file }) => ({ index, name: file.name, sent: sent.has(file) }))
 			: [],

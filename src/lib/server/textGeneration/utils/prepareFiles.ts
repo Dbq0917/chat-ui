@@ -2,7 +2,9 @@ import type { EndpointMessage } from "$lib/server/endpoints/endpoints";
 import type { OpenAI } from "openai";
 import { stripThink } from "$lib/utils/stripThink";
 import { stripLoneSurrogates } from "./loneSurrogates";
+import { logger } from "$lib/server/logger";
 import type { makeImageProcessor } from "$lib/server/endpoints/images";
+import type { MessageFile } from "$lib/types/Message";
 import {
 	MessageToolUpdateType,
 	MessageUpdateType,
@@ -28,10 +30,18 @@ import {
 	historyCost,
 	planWindow,
 	renderWindow,
+	saveHistoryWindowStart,
 	windowLimitChars,
 	type HistoryUnit,
 } from "./historyWindow";
-import { prepareAttachments, type AttachmentMode, type AttachmentReport } from "./attachmentBudget";
+import {
+	CLIPBOARD_MIME,
+	isTextMime,
+	prepareAttachments,
+	type AttachmentMode,
+	type AttachmentReport,
+	type FileResolver,
+} from "./attachmentBudget";
 import {
 	makeToolImageReader,
 	REPLAYED_TOOL_IMAGES,
@@ -370,7 +380,18 @@ export type HistoryOptions = {
 	/** HISTORY_SLIDING_WINDOW, off keeps the legacy budget and its per-output cap */
 	slidingWindow?: boolean;
 	/** where the window start is kept, without it every request picks its own start */
-	window?: { conversationId: ObjectId; stored?: StoredHistoryWindow };
+	window?: {
+		conversationId: ObjectId;
+		stored?: StoredHistoryWindow;
+		save?: (conversationId: ObjectId, start: StoredHistoryWindow) => Promise<void>;
+	};
+	/**
+	 * fetches a file the message still references by hash. With the sliding
+	 * window the start is planned from message metadata first and only the
+	 * files of the kept rounds are fetched; without it every file is fetched,
+	 * as before. A missing file must come back undefined, never throw.
+	 */
+	readFile?: (file: MessageFile) => Promise<MessageFile | undefined>;
 	/** minimal after the provider refused the request for its size */
 	attachments?: AttachmentMode;
 	/** the truncation marker points at jobs and sandboxes */
@@ -415,8 +436,14 @@ export async function prepareMessagesWithFiles(
 	if (!history.units || !options?.contextLengthTokens) return history.messages;
 	const limitChars = windowLimitChars(options.contextLengthTokens, options.maxOutputTokens);
 	const fixedChars = PROMPT_OVERHEAD_TOKENS * CHARS_PER_TOKEN;
+	// a start planned from metadata while gating the attachment fetches wins:
+	// the rounds it cut were never fetched and render as placeholders
+	const stored = history.windowStart ?? options.window?.stored;
 	if (!options.window) {
-		return renderWindow(history.units, planWindow(history.units, { limitChars, fixedChars }));
+		return renderWindow(
+			history.units,
+			planWindow(history.units, { limitChars, fixedChars, stored })
+		);
 	}
 	return createHistoryWindow({
 		conversationId: options.window.conversationId,
@@ -424,7 +451,8 @@ export async function prepareMessagesWithFiles(
 		offset: 0,
 		limitChars,
 		fixedChars,
-		stored: options.window.stored,
+		stored,
+		save: options.window.save,
 	}).fit(history.messages);
 }
 
@@ -437,43 +465,153 @@ export async function prepareHistory(
 	imageProcessor: ReturnType<typeof makeImageProcessor>,
 	isMultimodal: boolean,
 	options?: HistoryOptions
-): Promise<{ messages: ChatMessageParam[]; units?: HistoryUnit[]; attachments: AttachmentReport }> {
+): Promise<{
+	messages: ChatMessageParam[];
+	units?: HistoryUnit[];
+	attachments: AttachmentReport;
+	/** start planned from metadata while gating attachment fetches, already persisted */
+	windowStart?: StoredHistoryWindow;
+}> {
 	const sliding = Boolean(
 		options?.slidingWindow && options.contextLengthTokens && options.contextLengthTokens > 0
 	);
+	// Files still referenced by hash are fetched window-first: the start is
+	// planned from message metadata, then only the rounds the window keeps are
+	// downloaded — no full scan of every attachment on every follow-up.
+	const hasHashFiles = messages.some((message) =>
+		(message.files ?? []).some((file) => file.type === "hash")
+	);
+	const gate =
+		sliding &&
+		Boolean(options?.readFile) &&
+		messages.some((message) =>
+			(message.files ?? []).some(
+				(file) => file.type === "hash" && (file.mime === CLIPBOARD_MIME || isTextMime(file.mime))
+			)
+		);
+	let windowStart: StoredHistoryWindow | undefined;
+	let resolveFile: FileResolver | undefined;
+	if (gate && options) {
+		const planned = await planAttachmentWindow(messages, imageProcessor, isMultimodal, options);
+		windowStart = planned.windowStart;
+		resolveFile = planned.resolveFile;
+	} else if (options?.readFile && hasHashFiles) {
+		const readFile = options.readFile;
+		resolveFile = async (file) => (await readFile(file)) ?? undefined;
+	}
 	const { prepared, attachments } = await prepareEntries(
 		messages,
 		imageProcessor,
 		isMultimodal,
 		options,
-		!sliding
+		!sliding,
+		resolveFile
 	);
-	if (!sliding) return { messages: legacyBudget(prepared, options), attachments };
-	const units = historyUnits(messages, prepared);
-	return { messages: units.flatMap((unit) => unit.messages), units, attachments };
+	if (!sliding) return { messages: legacyBudget(prepared, options), attachments, windowStart };
+	const { units } = historyUnits(messages, prepared);
+	return { messages: units.flatMap((unit) => unit.messages), units, attachments, windowStart };
 }
 
-function historyUnits(messages: HistoryMessage[], prepared: PreparedEntry[]): HistoryUnit[] {
-	return prepared.flatMap((entry, i): HistoryUnit[] => {
+/**
+ * plans the window start from message metadata — every cost but the attachment
+ * text is exact, files contribute their stored size — then resolves only the
+ * files of the rounds the window keeps. A moved start is persisted here, the
+ * same write the window itself would do when it slid.
+ */
+async function planAttachmentWindow(
+	messages: HistoryMessage[],
+	imageProcessor: ReturnType<typeof makeImageProcessor>,
+	isMultimodal: boolean,
+	options: HistoryOptions
+): Promise<{ windowStart?: StoredHistoryWindow; resolveFile: FileResolver }> {
+	const limitChars = windowLimitChars(options.contextLengthTokens ?? 0, options.maxOutputTokens);
+	const fixedChars = PROMPT_OVERHEAD_TOKENS * CHARS_PER_TOKEN;
+	const stored =
+		options.window?.stored && options.window.stored.limitChars >= limitChars
+			? options.window.stored
+			: undefined;
+	const { prepared: estimated } = await prepareEntries(
+		messages,
+		imageProcessor,
+		isMultimodal,
+		options,
+		false,
+		undefined,
+		true
+	);
+	const { units, messageIndex } = historyUnits(messages, estimated);
+	const plan = planWindow(units, { limitChars, fixedChars, stored });
+
+	// the units renderWindow keeps, mapped back to their messages: the window
+	// itself, everything ahead of and including the brief, and the user message
+	// reopening the turn the window starts in
+	let kept: Set<number> | undefined;
+	const brief = units.findIndex((unit) => unit.opensTurn);
+	if (brief !== -1 && plan.from > brief + 1) {
+		const reopened = units.slice(0, plan.from + 1).findLastIndex((unit) => unit.opensTurn);
+		const set = new Set<number>();
+		units.forEach((unit, i) => {
+			if (i >= plan.from || i <= brief || i === reopened || unit.head) {
+				set.add(messageIndex[i]);
+			}
+		});
+		kept = set;
+	}
+
+	let windowStart: StoredHistoryWindow | undefined;
+	if (plan.moved && plan.start) {
+		windowStart = { ...plan.start, limitChars };
+		if (options.window) {
+			const save = options.window.save ?? saveHistoryWindowStart;
+			try {
+				await save(options.window.conversationId, windowStart);
+			} catch (err) {
+				logger.warn(
+					{ conversationId: options.window.conversationId.toString(), err: String(err) },
+					"[history] could not store the window start"
+				);
+			}
+		}
+	}
+
+	const readFile = options.readFile ?? (async () => undefined);
+	const resolveFile: FileResolver = async (file, index) =>
+		kept && !kept.has(index) ? "omitted" : ((await readFile(file)) ?? undefined);
+	return { windowStart, resolveFile };
+}
+
+function historyUnits(
+	messages: HistoryMessage[],
+	prepared: PreparedEntry[]
+): { units: HistoryUnit[]; messageIndex: number[] } {
+	const messageIndex: number[] = [];
+	const units = prepared.flatMap((entry, i): HistoryUnit[] => {
 		const message = messages[i];
 		const replayed = Array.isArray(entry) ? entry : entry.replay;
-		if (message.from === "system") return [{ messages: replayed, head: true, rounds: 0 }];
-		const start = (round: number) => (message.id ? { messageId: message.id, round } : undefined);
-		if (message.from === "user") {
-			return [{ messages: replayed, opensTurn: true, rounds: 0, start: start(0) }];
-		}
-		let round = 0;
-		return groupRounds(replayed).map((group) => {
-			const isRound = group[0].role === "assistant" && (group[0].tool_calls?.length ?? 0) > 0;
-			const unit: HistoryUnit = {
-				messages: group,
-				rounds: isRound ? 1 : 0,
-				start: start(round),
-				question: isRound ? answeredQuestion(group) : undefined,
-			};
-			if (isRound) round += 1;
-			return unit;
-		});
+		const built = messageUnits(message, replayed);
+		messageIndex.push(...built.map(() => i));
+		return built;
+	});
+	return { units, messageIndex };
+}
+
+function messageUnits(message: HistoryMessage, replayed: ChatMessageParam[]): HistoryUnit[] {
+	if (message.from === "system") return [{ messages: replayed, head: true, rounds: 0 }];
+	const start = (round: number) => (message.id ? { messageId: message.id, round } : undefined);
+	if (message.from === "user") {
+		return [{ messages: replayed, opensTurn: true, rounds: 0, start: start(0) }];
+	}
+	let round = 0;
+	return groupRounds(replayed).map((group) => {
+		const isRound = group[0].role === "assistant" && (group[0].tool_calls?.length ?? 0) > 0;
+		const unit: HistoryUnit = {
+			messages: group,
+			rounds: isRound ? 1 : 0,
+			start: start(round),
+			question: isRound ? answeredQuestion(group) : undefined,
+		};
+		if (isRound) round += 1;
+		return unit;
 	});
 }
 
@@ -482,7 +620,9 @@ async function prepareEntries(
 	imageProcessor: ReturnType<typeof makeImageProcessor>,
 	isMultimodal: boolean,
 	options: HistoryOptions | undefined,
-	capToolOutputs: boolean
+	capToolOutputs: boolean,
+	resolveFile?: FileResolver,
+	estimateOnly?: boolean
 ): Promise<{ prepared: PreparedEntry[]; attachments: AttachmentReport }> {
 	const { contentOf, report } = await prepareAttachments(messages, imageProcessor, isMultimodal, {
 		limitChars: options?.contextLengthTokens
@@ -490,14 +630,17 @@ async function prepareEntries(
 			: undefined,
 		mode: options?.attachments,
 		mlAssistant: options?.mlAssistant,
+		resolveFile,
+		estimateOnly,
 	});
-	const toolImages = options?.replayToolHistory
-		? await replayedToolImages(messages, {
-				multimodal: isMultimodal,
-				imageProcessor,
-				read: options.readToolImage ?? makeToolImageReader(),
-			})
-		: new Map<string, ResolvedToolImage[]>();
+	const toolImages =
+		options?.replayToolHistory && !estimateOnly
+			? await replayedToolImages(messages, {
+					multimodal: isMultimodal,
+					imageProcessor,
+					read: options.readToolImage ?? makeToolImageReader(),
+				})
+			: new Map<string, ResolvedToolImage[]>();
 	const prepared = messages.map((message, index): PreparedEntry => {
 		if (message.from === "user") {
 			return [{ role: "user", content: contentOf(index) }];

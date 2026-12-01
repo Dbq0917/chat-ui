@@ -19,6 +19,7 @@ import { historyWindowEnabled } from "$lib/server/textGeneration/utils/historyWi
 import { windowLimitChars } from "$lib/server/textGeneration/utils/historyWindow";
 import { prepareAttachments } from "$lib/server/textGeneration/utils/attachmentBudget";
 import { fetchWithProviderFallback } from "./providerFallback";
+import { tryDownloadFile } from "$lib/server/files/downloadFile";
 import { servingProvider } from "./servingProvider";
 import { inferenceBillingHeaders } from "$lib/server/billing";
 // uuid import removed (no tool call ids)
@@ -153,6 +154,9 @@ export async function endpointOai(
 					? windowLimitChars(model.contextLength, parameters?.max_tokens)
 					: undefined,
 				mode: attachments,
+				resolveFile: conversationId
+					? async (file) => (await tryDownloadFile(file.value, conversationId)) ?? undefined
+					: undefined,
 			});
 			onAttachments?.(report);
 			const prompt = await buildPrompt({
@@ -240,6 +244,9 @@ export async function endpointOai(
 					maxOutputTokens: parameters?.max_tokens,
 					slidingWindow: historyWindowEnabled(),
 					window: conversationId ? { conversationId, stored: historyWindow } : undefined,
+					readFile: conversationId
+						? (file) => tryDownloadFile(file.value, conversationId)
+						: undefined,
 					attachments,
 					onAttachments,
 				});

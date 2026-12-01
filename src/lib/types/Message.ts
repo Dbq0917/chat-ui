@@ -84,4 +84,6 @@ export type MessageFile = {
 	name: string;
 	value: string;
 	mime: string;
+	/** byte size from storage metadata, kept on hash files so placeholders and budgets need no download */
+	size?: number;
 };

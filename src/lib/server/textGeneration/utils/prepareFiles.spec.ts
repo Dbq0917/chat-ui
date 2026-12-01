@@ -3,6 +3,7 @@ import { ObjectId } from "mongodb";
 import { collections, ready } from "$lib/server/database";
 import type { Conversation } from "$lib/types/Conversation";
 import type { OpenAI } from "openai";
+import type { MessageFile } from "$lib/types/Message";
 import { prepareHistory, prepareMessagesWithFiles, type HistoryMessage } from "./prepareFiles";
 import {
 	historyCost,
@@ -1279,6 +1280,103 @@ describe("sliding history window", () => {
 			true
 		);
 		expect(sent.filter((m) => m.role === "assistant").every((m) => m.tool_calls)).toBe(true);
+	});
+
+	it("fetches only the attachments of the rounds the window keeps", async () => {
+		// sixty Q&A rounds, every user turn but the brief carries a 20k text
+		// file; the window only has room for the last four rounds
+		const ROUNDS = 60;
+		const FILE_CHARS = 20_000;
+		const fileText = (i: number) => `data-${i}-` + "x".repeat(FILE_CHARS - `data-${i}-`.length);
+		const texts = new Map<string, string>(
+			Array.from({ length: ROUNDS }, (_, i) => [`f${i}.txt`, fileText(i)] as const)
+		);
+		const hashFile = (i: number): MessageFile => ({
+			type: "hash",
+			name: `f${i}.txt`,
+			value: `sha${i}`,
+			mime: "text/plain",
+			size: Buffer.byteLength(fileText(i)),
+		});
+		const base64File = (i: number): MessageFile => ({
+			type: "base64",
+			name: `f${i}.txt`,
+			value: Buffer.from(fileText(i)).toString("base64"),
+			mime: "text/plain",
+		});
+		const build = (file: (i: number) => MessageFile): HistoryMessage[] =>
+			Array.from({ length: ROUNDS }, (_, i): HistoryMessage[] => [
+				{
+					id: `u${i}`,
+					from: "user",
+					content: `question ${i}`,
+					...(i > 0 ? { files: [file(i)] } : {}),
+				},
+				{
+					id: `a${i}`,
+					from: "assistant",
+					content: `answer-${i}-` + "a".repeat(FILE_CHARS - `answer-${i}-`.length),
+				},
+			]).flat();
+		// (97430 - 4096) * 3 = 280_002 chars of window, about four rounds
+		const options = {
+			replayToolHistory: true,
+			contextLengthTokens: 97_430,
+			slidingWindow: true,
+		} as const;
+		const keptFiles = ["f56.txt", "f57.txt", "f58.txt", "f59.txt"];
+		const expectedStart = { messageId: "u56", round: 0, limitChars: 280_002 };
+
+		const fetched: string[] = [];
+		const readFile = async (file: MessageFile) => {
+			fetched.push(file.name);
+			return {
+				...file,
+				type: "base64" as const,
+				value: Buffer.from(texts.get(file.name) ?? "").toString("base64"),
+			};
+		};
+		const save = vi.fn(async () => {});
+		const history = await prepareHistory(build(hashFile), imageProcessor, false, {
+			...options,
+			readFile,
+			window: { conversationId: new ObjectId(), save },
+		});
+
+		// the count lands on the four surviving rounds alone
+		expect(fetched).toEqual(keptFiles);
+		// the start planned from metadata is stored like a slid window's
+		expect(save).toHaveBeenCalledTimes(1);
+		expect(save).toHaveBeenCalledWith(expect.any(ObjectId), expectedStart);
+		// cut files stand as name+size placeholders, their content never fetched
+		const prepared = JSON.stringify(history.messages);
+		expect(prepared).toContain("[file omitted from context: f10.txt (20,000 bytes)]");
+		expect(prepared).not.toContain("data-10-");
+		expect(prepared).toContain("data-59-");
+
+		// the windowed request renders the kept rounds byte-identically to a run
+		// that had every file fetched up front
+		const sent = await prepareMessagesWithFiles(build(hashFile), imageProcessor, false, {
+			...options,
+			readFile: async (file: MessageFile) => ({
+				...file,
+				type: "base64" as const,
+				value: Buffer.from(texts.get(file.name) ?? "").toString("base64"),
+			}),
+			window: { conversationId: new ObjectId(), save: vi.fn(async () => {}) },
+		});
+		const referenceSave = vi.fn(async () => {});
+		const reference = await prepareMessagesWithFiles(build(base64File), imageProcessor, false, {
+			...options,
+			window: { conversationId: new ObjectId(), save: referenceSave },
+		});
+		expect(sent).toEqual(reference);
+		expect(referenceSave).toHaveBeenCalledWith(expect.any(ObjectId), expectedStart);
+		const sentText = JSON.stringify(sent);
+		expect(sentText).toContain("question 56");
+		expect(sentText).toContain("question 59");
+		expect(sentText).not.toContain("question 55");
+		expect(sentText).toContain("[Earlier history omitted:");
 	});
 
 	describe("the stored start", () => {
